@@ -82,6 +82,9 @@ SAMPLES = {
     "shopify-token": "t = " + q("shp" + "at_" + fake(32, HEX_LOWER)),
     "azure-storage-key": "conn = " + q("DefaultEndpointsProtocol=https;AccountName=demo;Account"
                                        + "Key=" + fake(86, ALNUM + "+/") + "==;"),
+    "digitalocean-token": "t = " + q("do" + "p_v1_" + fake(64, HEX_LOWER)),
+    "databricks-token": "t = " + q("da" + "pi" + fake(32, HEX_LOWER)),
+    "age-secret-key": "k = " + q("AGE-" + "SECRET-KEY-1" + fake(58, "QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L")),
     "jwt": "t = " + q("ey" + "J" + fake(20) + ".ey" + "J" + fake(30) + "." + fake(30)),
     "db-connection-string": "url = " + q("postgres://admin:" + "Tr0ub4dor" + "Fake@db.internal:5432/app"),
     "generic-password": "db_pass" + "word = " + q("Tr0ub4dor" + "-fake-9"),  # leak-guard:ignore (dict key looks like a password assignment)
@@ -204,7 +207,7 @@ class RedactionTests(unittest.TestCase):
         a = lg.scan_text(SAMPLES["npm-token"], "a")[0]
         b = lg.scan_text(SAMPLES["npm-token"], "b")[0]
         self.assertEqual(a.fingerprint, b.fingerprint)
-        self.assertEqual(len(a.fingerprint), 16)
+        self.assertEqual(len(a.fingerprint), 24)
 
 
 class IgnoreTests(unittest.TestCase):
@@ -437,6 +440,135 @@ def run_cli(argv):
     with redirect_stdout(buffer), redirect_stderr(io.StringIO()):
         code = lg.main(argv)
     return code, buffer.getvalue()
+
+
+
+
+class V11FeatureTests(unittest.TestCase):
+    """Baselines, --fail-on, rule selection, --dedupe and explicit-file fixes."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="leakguard-v11-")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def write(self, rel, text):
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return path
+
+    def test_fingerprint_is_salted_not_plain_sha256(self):
+        import hashlib
+        secret = "Tr0ub4dor" + "-fake-9"
+        finding = lg.Finding("generic-password", "x", "medium", "a.py", 1, 1, secret)
+        plain = hashlib.sha256(secret.encode()).hexdigest()[:16]
+        self.assertNotEqual(finding.fingerprint[:16], plain)
+        other = lg.Finding("generic-api-key", "x", "medium", "a.py", 1, 1, secret)
+        self.assertNotEqual(finding.fingerprint, other.fingerprint)
+        self.assertEqual(finding.fingerprint, lg.secret_fingerprint("generic-password", secret))
+
+    def test_baseline_round_trip_hides_only_known_findings(self):
+        self.write("a.py", SAMPLES["github-pat"] + "\n")
+        baseline = os.path.join(self.root, "base.json")
+        code, out = run_cli([self.root, "--write-baseline", baseline])
+        self.assertEqual(code, 0)
+        with open(baseline, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn(SAMPLES["github-pat"].split('"')[1], text)  # no raw secret
+        self.assertEqual(run_cli([self.root, "--baseline", baseline])[0], 0)
+        self.write("b.py", SAMPLES["npm-token"] + "\n")
+        code, out = run_cli([self.root, "--baseline", baseline, "--json"])
+        data = json.loads(out)
+        self.assertEqual(code, 1)
+        self.assertEqual([f["rule_id"] for f in data["findings"]], ["npm-token"])
+        self.assertEqual(data["summary"]["suppressed_by_baseline"], 1)
+
+    def test_default_baseline_file_is_picked_up(self):
+        self.write("a.py", SAMPLES["github-pat"] + "\n")
+        run_cli([self.root, "--write-baseline",
+                 os.path.join(self.root, lg.BASELINE_FILE_NAME)])
+        self.assertEqual(run_cli([self.root])[0], 0)
+
+    def test_bad_baseline_is_error(self):
+        bad = self.write("bad.json", "[]")
+        self.assertEqual(run_cli([self.root, "--baseline", bad])[0], 2)
+
+    def test_fail_on_shows_all_but_gates_exit(self):
+        self.write("a.py", SAMPLES["jwt"] + "\n")
+        code, out = run_cli([self.root, "--fail-on", "high", "--no-color"])
+        self.assertEqual(code, 0)
+        self.assertIn("jwt", out)
+        self.assertEqual(run_cli([self.root, "--fail-on", "medium"])[0], 1)
+
+    def test_rule_selection(self):
+        self.write("a.py", SAMPLES["github-pat"] + "\n" + SAMPLES["jwt"] + "\n")
+        data = json.loads(run_cli([self.root, "--json", "--rule", "jwt"])[1])
+        self.assertEqual([f["rule_id"] for f in data["findings"]], ["jwt"])
+        data = json.loads(run_cli([self.root, "--json", "--skip-rule", "jwt"])[1])
+        self.assertEqual([f["rule_id"] for f in data["findings"]], ["github-pat"])
+        self.assertEqual(run_cli([self.root, "--rule", "no-such-rule"])[0], 2)
+
+    def test_dedupe_directory(self):
+        self.write("a.py", SAMPLES["github-pat"] + "\n")
+        self.write("b.py", SAMPLES["github-pat"] + "\n")
+        data = json.loads(run_cli([self.root, "--json", "--dedupe"])[1])
+        self.assertEqual(data["summary"]["total"], 1)
+        self.assertEqual(data["findings"][0]["occurrences"], 2)
+
+    def test_explicit_symlink_is_followed(self):
+        if not hasattr(os, "symlink"):
+            self.skipTest("no symlinks")
+        real = self.write("real.py", SAMPLES["github-pat"] + "\n")
+        link = os.path.join(self.root, "link.py")
+        try:
+            os.symlink(real, link)
+        except OSError:
+            self.skipTest("cannot create symlinks here")
+        self.assertEqual(run_cli([link])[0], 1)
+
+    def test_unscannable_explicit_file_is_not_reported_clean(self):
+        path = self.write("big.txt", "a" * (lg.MAX_FILE_SIZE + 10))
+        code, out = run_cli([path, "--no-color"])
+        self.assertEqual(code, 2)
+        self.assertIn("was not scanned", out)
+        self.assertNotIn("No secrets found", out)
+
+    def test_invalid_numbers_rejected(self):
+        with redirect_stderr(io.StringIO()):
+            for argv in (["--history", "--max-count", "0"], ["--entropy-threshold", "-1"]):
+                with self.assertRaises(SystemExit):
+                    lg.build_parser().parse_args(argv)
+
+
+@unittest.skipUnless(git_available(), "git not installed")
+class HistoryDedupeTests(unittest.TestCase):
+    def test_history_dedupe_keeps_first_introduction(self):
+        repo = tempfile.mkdtemp(prefix="leakguard-dedupe-")
+        try:
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=repo, check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                                      ).stdout.decode().strip()
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "Leak Guard Test")
+            git("config", "commit.gpgsign", "false")
+            for name in ("a.py", "b.py"):
+                with open(os.path.join(repo, name), "w") as handle:
+                    handle.write(SAMPLES["github-pat"] + "\n")
+                git("add", name)
+                git("commit", "-qm", name)
+                if name == "a.py":
+                    first = git("rev-parse", "HEAD")
+            data = json.loads(run_cli([repo, "--history", "--dedupe", "--json"])[1])
+            self.assertEqual(data["summary"]["total"], 1)
+            self.assertEqual(data["findings"][0]["commit"], first)
+            self.assertEqual(data["findings"][0]["occurrences"], 2)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
 
 
 if __name__ == "__main__":

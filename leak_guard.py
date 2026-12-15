@@ -11,6 +11,8 @@ and git hooks.
     python leak_guard.py --staged          scan what is about to be committed
     python leak_guard.py --history         scan every commit reachable from HEAD
     python leak_guard.py install-hook      add a git pre-commit hook
+    python leak_guard.py --write-baseline .leakguard-baseline.json
+                                           accept today's findings, flag only new ones
 
 Author:  w8eyzzz (https://github.com/nexus-ygk)
 License: MIT
@@ -20,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import functools
 import hashlib
 import json
 import math
@@ -31,17 +34,20 @@ import sys
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __author__ = "w8eyzzz"
 
 TOOL_NAME = "Leak Guard"
 INFO_URI = "https://github.com/nexus-ygk/leak-guard"
 IGNORE_MARKER = "leak-guard:ignore"
 IGNORE_FILE_NAME = ".leakguardignore"
+BASELINE_FILE_NAME = ".leakguard-baseline.json"
 MAX_FILE_SIZE = 2 * 1024 * 1024  # 2 MB
 DEFAULT_ENTROPY_THRESHOLD = 4.0
 HISTORY_COMMIT_MARKER = "leak-guard-commit:"
 HOOK_SIGNATURE = "# installed by leak_guard.py install-hook"
+BASELINE_VERSION = 1
+FINGERPRINT_ITERATIONS = 20000
 
 SKIP_DIRS = frozenset({
     ".git", ".hg", ".svn", "node_modules", "venv", ".venv", "__pycache__",
@@ -201,6 +207,15 @@ RULES: Tuple[Rule, ...] = (
     _rule("azure-storage-key", "Azure storage account key",
           r"AccountKey=([A-Za-z0-9+/]{86}==)",
           "critical", "Azure Storage account key inside a connection string."),
+    _rule("digitalocean-token", "DigitalOcean token",
+          r"\b(do[opr]_v1_[a-f0-9]{64})\b",
+          "critical", "DigitalOcean personal access, OAuth or refresh token (dop_v1_)."),
+    _rule("databricks-token", "Databricks access token",
+          r"\b(dapi[a-f0-9]{32}(?:-\d)?)\b",
+          "high", "Databricks personal access token (dapi...)."),
+    _rule("age-secret-key", "age encryption secret key",
+          r"\b(AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58})\b",
+          "critical", "Private key for the age file-encryption tool."),
     _rule("jwt", "JSON Web Token",
           r"\b(eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})",
           "medium", "Signed JWT - often a live session or service token."),
@@ -275,6 +290,21 @@ def entropy_threshold_for(value: str, base_threshold: float) -> float:
     return base_threshold
 
 
+@functools.lru_cache(maxsize=4096)
+def secret_fingerprint(rule_id: str, secret: str) -> str:
+    """Slow, salted hash of a secret.
+
+    A plain SHA-256 of a short password can be reversed with a dictionary in
+    seconds, and fingerprints end up in JSON reports, SARIF uploads and
+    baseline files that may be shared. PBKDF2 with a per-rule salt makes that
+    expensive while staying stable across runs.
+    """
+    salt = f"leak-guard/fp/v2/{rule_id}".encode("utf-8")
+    digest = hashlib.pbkdf2_hmac("sha256", secret.encode("utf-8", "replace"),
+                                 salt, FINGERPRINT_ITERATIONS)
+    return digest.hex()[:24]
+
+
 def redact(secret: str) -> str:
     """Show only the first 4 characters: ``AKIA***``."""
     if len(secret) <= 4:
@@ -308,8 +338,8 @@ class Finding:
 
     @property
     def fingerprint(self) -> str:
-        """Stable, non-reversible id of the secret value (for de-duplication)."""
-        return hashlib.sha256(self.secret.encode("utf-8", "replace")).hexdigest()[:16]
+        """Stable id of the secret value, for de-duplication and baselines."""
+        return secret_fingerprint(self.rule_id, self.secret)
 
     def to_dict(self) -> Dict[str, object]:
         data: Dict[str, object] = {
@@ -336,6 +366,9 @@ class ScanResult:
     findings: List[Finding] = field(default_factory=list)
     files_scanned: int = 0
     files_skipped: int = 0
+    suppressed: int = 0                                   # hidden by a baseline
+    warnings: List[str] = field(default_factory=list)
+    occurrences: Dict[str, int] = field(default_factory=dict)  # fingerprint -> count (--dedupe)
 
     def counts(self) -> Dict[str, int]:
         counts = {name: 0 for name in reversed(SEVERITIES)}
@@ -501,34 +534,51 @@ def iter_files(root: str, ignore: Optional[IgnoreList] = None) -> Iterator[Tuple
             yield os.path.join(dirpath, name), rel
 
 
-def read_text_file(path: str) -> Optional[str]:
-    """Return file text, or None for binaries, huge files, links and unreadables."""
+def load_text_file(path: str, follow_symlinks: bool = False
+                   ) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(text, None)`` or ``(None, reason_it_was_skipped)``.
+
+    Symlinks are skipped while walking a tree (they can loop or point outside
+    it), but followed when the user names a file explicitly.
+    """
     try:
-        info = os.lstat(path)
-    except OSError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_SIZE:
-        return None
+        info = os.stat(path) if follow_symlinks else os.lstat(path)
+    except OSError as exc:
+        return None, f"unreadable ({exc.strerror or exc})"
+    if stat.S_ISLNK(info.st_mode):
+        return None, "symlink"
+    if not stat.S_ISREG(info.st_mode):
+        return None, "not a regular file"
+    if info.st_size > MAX_FILE_SIZE:
+        return None, f"larger than {MAX_FILE_SIZE // (1024 * 1024)} MB"
     if is_binary_path(path):
-        return None
+        return None, "binary file type"
     try:
         with open(path, "rb") as handle:
             data = handle.read()
-    except OSError:
-        return None
+    except OSError as exc:
+        return None, f"unreadable ({exc.strerror or exc})"
     if looks_binary(data):
-        return None
-    return data.decode("utf-8", errors="replace")
+        return None, "binary content"
+    return data.decode("utf-8", errors="replace"), None
+
+
+def read_text_file(path: str, follow_symlinks: bool = False) -> Optional[str]:
+    """Return file text, or None for binaries, huge files, links and unreadables."""
+    return load_text_file(path, follow_symlinks)[0]
 
 
 def scan_path(target: str, ignore: Optional[IgnoreList] = None, **options) -> ScanResult:
     """Scan a directory tree or a single file."""
-    result = ScanResult(mode="file" if os.path.isfile(target) else "directory",
-                        target=target)
+    single = os.path.isfile(target)
+    result = ScanResult(mode="file" if single else "directory", target=target)
     for full, rel in iter_files(target, ignore):
-        text = read_text_file(full)
+        text, reason = load_text_file(full, follow_symlinks=single)
         if text is None:
             result.files_skipped += 1
+            if single:
+                # Never report "clean" for a file we did not actually read.
+                result.warnings.append(f"{rel} was not scanned: {reason}")
             continue
         result.files_scanned += 1
         result.findings.extend(scan_text(text, rel, **options))
@@ -648,6 +698,79 @@ def scan_history(repo: str, ignore: Optional[IgnoreList] = None,
 
 
 # --------------------------------------------------------------------------- #
+# Post-processing: de-duplication and baselines
+# --------------------------------------------------------------------------- #
+
+def dedupe_findings(result: ScanResult) -> None:
+    """Keep one finding per (rule, secret), counting how often it appeared.
+
+    Git history is listed newest first, so the last occurrence seen is the
+    commit that first introduced the secret; that is the one we keep.
+    """
+    kept: Dict[Tuple[str, str], Finding] = {}
+    counts: Dict[str, int] = {}
+    for finding in result.findings:
+        key = (finding.rule_id, finding.fingerprint)
+        counts[finding.fingerprint] = counts.get(finding.fingerprint, 0) + 1
+        if result.mode == "history" or key not in kept:
+            kept[key] = finding
+    result.findings = list(kept.values())
+    result.occurrences = counts
+
+
+def baseline_key(finding: Finding) -> str:
+    return f"{finding.rule_id}:{finding.path}:{finding.fingerprint}"
+
+
+def write_baseline(result: ScanResult, path: str) -> int:
+    """Save the current findings as accepted. Returns how many were written."""
+    entries = sorted({baseline_key(f): {
+        "rule_id": f.rule_id, "path": f.path, "fingerprint": f.fingerprint,
+    } for f in result.findings}.items())
+    payload = {
+        "tool": "leak-guard",
+        "baseline_version": BASELINE_VERSION,
+        "note": "Accepted findings. Values are salted hashes, never the secrets themselves.",
+        "findings": [entry for _key, entry in entries],
+    }
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, indent=2)
+        handle.write("\n")
+    return len(entries)
+
+
+def load_baseline(path: str) -> set:
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+        raise ValueError("not a Leak Guard baseline file")
+    keys = set()
+    for entry in data["findings"]:
+        try:
+            keys.add(f"{entry['rule_id']}:{entry['path']}:{entry['fingerprint']}")
+        except (KeyError, TypeError):
+            raise ValueError("baseline entry is missing rule_id/path/fingerprint") from None
+    return keys
+
+
+def apply_baseline(result: ScanResult, keys: set) -> None:
+    before = len(result.findings)
+    result.findings = [f for f in result.findings if baseline_key(f) not in keys]
+    result.suppressed += before - len(result.findings)
+
+
+def select_rules(only: Sequence[str], skip: Sequence[str]) -> Tuple[Tuple[Rule, ...], bool]:
+    """Resolve --rule / --skip-rule into (pattern rules, entropy enabled)."""
+    unknown = [rid for rid in list(only) + list(skip) if rid not in RULES_BY_ID]
+    if unknown:
+        raise ValueError("unknown rule id(s): " + ", ".join(unknown)
+                         + " (see --list-rules)")
+    chosen = [r for r in ALL_RULES if (not only or r.id in only) and r.id not in skip]
+    entropy_on = any(r.id == ENTROPY_RULE.id for r in chosen)
+    return tuple(r for r in chosen if r.id != ENTROPY_RULE.id), entropy_on
+
+
+# --------------------------------------------------------------------------- #
 # Pre-commit hook
 # --------------------------------------------------------------------------- #
 
@@ -740,6 +863,14 @@ def render_text(result: ScanResult, color: bool = False) -> str:
         out.append(detail)
         if finding.commit:
             out.append(style("dim", f"    commit {finding.commit[:12]}"))
+        seen = result.occurrences.get(finding.fingerprint, 0)
+        if seen > 1:
+            out.append(style("dim", f"    seen {seen} times (showing first introduction)"
+                                    if result.mode == "history" else f"    seen {seen} times"))
+    for warning in result.warnings:
+        out.append(style("medium", f"[warn] {warning}"))
+    if result.suppressed:
+        out.append(style("dim", f"[i] {result.suppressed} known finding(s) hidden by the baseline."))
     if result.findings:
         counts = ", ".join(f"{n} {name}" for name, n in result.counts().items() if n)
         out.append("")
@@ -747,6 +878,8 @@ def render_text(result: ScanResult, color: bool = False) -> str:
                    f" ({counts})")
         out.append(style("dim", "    Remove them, rotate any real keys, or mark a false "
                                 f"positive with '# {IGNORE_MARKER}'."))
+    elif result.files_scanned == 0 and result.warnings:
+        out.append(style("medium", "[?] Nothing was scanned."))
     else:
         out.append(style("green", "[ok] No secrets found."))
     return "\n".join(out)
@@ -760,8 +893,12 @@ def render_json(result: ScanResult) -> str:
         "target": result.target,
         "files_scanned": result.files_scanned,
         "files_skipped": result.files_skipped,
-        "summary": {"total": len(result.findings), **result.counts()},
-        "findings": [f.to_dict() for f in result.findings],
+        "summary": {"total": len(result.findings), **result.counts(),
+                    "suppressed_by_baseline": result.suppressed},
+        "warnings": result.warnings,
+        "findings": [dict(f.to_dict(), **({"occurrences": result.occurrences[f.fingerprint]}
+                                         if f.fingerprint in result.occurrences else {}))
+                     for f in result.findings],
     }
     return json.dumps(payload, indent=2)
 
@@ -829,6 +966,26 @@ def render_rules_table() -> str:
 # CLI
 # --------------------------------------------------------------------------- #
 
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a whole number: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return value
+
+
+def _entropy_bits(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not 0 < value <= 8:
+        raise argparse.ArgumentTypeError("must be between 0 and 8 bits per character")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="leak_guard.py",
@@ -850,13 +1007,28 @@ def build_parser() -> argparse.ArgumentParser:
                      help="output SARIF 2.1.0 (GitHub code scanning)")
     parser.add_argument("--all-refs", action="store_true",
                         help="with --history: scan all branches and tags, not just HEAD")
-    parser.add_argument("--max-count", type=int, metavar="N",
+    parser.add_argument("--max-count", type=_positive_int, metavar="N",
                         help="with --history: only the newest N commits")
     parser.add_argument("--min-severity", choices=SEVERITIES, default="low",
                         help="hide findings below this severity (default: low)")
+    parser.add_argument("--fail-on", choices=SEVERITIES, metavar="LEVEL",
+                        help="show every finding, but only exit 1 when one is at least "
+                             "LEVEL (low, medium, high, critical)")
+    parser.add_argument("--rule", action="append", default=[], metavar="ID",
+                        help="only run this rule (repeatable; see --list-rules)")
+    parser.add_argument("--skip-rule", action="append", default=[], metavar="ID",
+                        help="never run this rule (repeatable)")
+    parser.add_argument("--dedupe", action="store_true",
+                        help="report each distinct secret once (with --history: the "
+                             "commit that first introduced it)")
+    parser.add_argument("--baseline", metavar="FILE",
+                        help=f"hide findings already recorded in this baseline file "
+                             f"(default: {BASELINE_FILE_NAME} in the scan root, if present)")
+    parser.add_argument("--write-baseline", metavar="FILE",
+                        help="save the current findings as a baseline and exit 0")
     parser.add_argument("--no-entropy", action="store_true",
                         help="disable the high-entropy string check")
-    parser.add_argument("--entropy-threshold", type=float,
+    parser.add_argument("--entropy-threshold", type=_entropy_bits,
                         default=DEFAULT_ENTROPY_THRESHOLD, metavar="BITS",
                         help=f"entropy cut-off in bits/char (default: {DEFAULT_ENTROPY_THRESHOLD})")
     parser.add_argument("--ignore-file", metavar="FILE",
@@ -903,8 +1075,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(render_rules_table())
         return 0
 
-    options = {"entropy": not args.no_entropy,
+    try:
+        rules, entropy_on = select_rules(args.rule, args.skip_rule)
+    except ValueError as exc:
+        print(f"leak-guard: {exc}", file=sys.stderr)
+        return 2
+    options = {"rules": rules,
+               "entropy": entropy_on and not args.no_entropy,
                "entropy_threshold": args.entropy_threshold}
+
     target = args.path
     if not os.path.exists(target):
         print(f"leak-guard: path not found: {target}", file=sys.stderr)
@@ -920,6 +1099,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"leak-guard: ignore file not found: {args.ignore_file}", file=sys.stderr)
             return 2
         ignore = IgnoreList.from_file(ignore_path)
+        baseline_path = args.baseline
+        if not baseline_path and not args.write_baseline:
+            default_baseline = os.path.join(root, BASELINE_FILE_NAME)
+            if os.path.isfile(default_baseline):
+                baseline_path = default_baseline
+        baseline_keys: set = set()
+        if baseline_path:
+            try:
+                baseline_keys = load_baseline(baseline_path)
+            except (OSError, ValueError) as exc:
+                print(f"leak-guard: cannot read baseline {baseline_path}: {exc}",
+                      file=sys.stderr)
+                return 2
 
         if args.staged:
             result = scan_staged(root, ignore, **options)
@@ -934,6 +1126,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     floor = SEVERITY_RANK[args.min_severity]
     result.findings = [f for f in result.findings if SEVERITY_RANK[f.severity] >= floor]
+    if args.dedupe:
+        dedupe_findings(result)
+
+    if args.write_baseline:
+        try:
+            count = write_baseline(result, args.write_baseline)
+        except OSError as exc:
+            print(f"leak-guard: cannot write baseline: {exc}", file=sys.stderr)
+            return 2
+        print(f"Leak Guard baseline written to {args.write_baseline} ({count} finding(s) accepted).")
+        print("Commit it, then run with --baseline to report only new secrets.")
+        return 0
+    if baseline_keys:
+        apply_baseline(result, baseline_keys)
 
     if args.json:
         print(render_json(result))
@@ -942,7 +1148,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print(render_text(result, should_color(sys.stdout, args.no_color)))
 
-    if result.findings and not args.exit_zero:
+    if result.mode == "file" and result.files_scanned == 0:
+        return 2  # the one file we were asked to check could not be read
+    if args.exit_zero:
+        return 0
+    gate = SEVERITY_RANK[args.fail_on] if args.fail_on else floor
+    if any(SEVERITY_RANK[f.severity] >= gate for f in result.findings):
         return 1
     return 0
 
